@@ -33,6 +33,7 @@ type DeployRequest struct {
 	Branch         string
 	SHA            string
 	InstallationID int64
+	Token          string
 	RunID          string
 }
 
@@ -71,30 +72,79 @@ func (m *DeployManager) worker(appName string, queue <-chan DeployRequest) {
 	}
 }
 
-func (m *DeployManager) run(req DeployRequest) (DeployTiming, error) {
-	start := time.Now()
-	m.logger.Printf("[deploy:%s] start %s@%s (%s) -> %s", req.RunID, req.Repo, req.SHA, req.Branch, req.App.Name)
-
-	token, err := m.github.DeployToken(req.InstallationID)
-	if err != nil {
-		m.logger.Printf("[deploy:%s] failed to get GitHub token: %v", req.RunID, err)
-		return DeployTiming{}, err
+// reportStatus asks for the token again: a deploy can outlive the cached
+// installation token it started with, and GitHub rejects an expired one.
+func (m *DeployManager) reportStatus(req DeployRequest, state string, description string, logf func(string, ...any)) {
+	var (
+		token string
+		err   error
+	)
+	if req.InstallationID != 0 {
+		token, err = m.github.DeployToken(req.InstallationID)
+	} else if external := strings.TrimSpace(req.Token); external != "" {
+		token = external
+	} else {
+		token, err = m.github.DeployToken(req.InstallationID)
 	}
-
-	_ = m.github.CreateCommitStatus(req.Repo, req.SHA, token, "pending", "Single Server deploying "+req.App.Name)
-
-	timing, err := m.runKamal(req, token)
 	if err == nil {
-		err = m.runHealthcheck(req.App, req.RunID)
+		err = m.github.CreateCommitStatus(req.Repo, req.SHA, token, state, description)
 	}
 	if err != nil {
-		_ = m.github.CreateCommitStatus(req.Repo, req.SHA, token, "failure", "Single Server deploy failed: "+err.Error())
-		m.logger.Printf("[deploy:%s] failed after %dms: %v", req.RunID, time.Since(start).Milliseconds(), err)
+		if logf == nil && m.logger != nil {
+			logf = m.logger.Printf
+		}
+		if logf != nil {
+			logf("[deploy:%s] could not report %s status to GitHub: %v", req.RunID, state, err)
+		}
+	}
+}
+
+func (m *DeployManager) run(req DeployRequest) (DeployTiming, error) {
+	unlock, err := acquireAppDeployLock(req.App.Name)
+	if err != nil {
+		m.logger.Printf("[deploy:%s] failed to acquire deploy lock: %v", req.RunID, err)
+		return DeployTiming{}, err
+	}
+	defer unlock()
+
+	runLog := newDeployRunLogger(m.logger, req.App.Name)
+	defer runLog.Close()
+
+	start := time.Now()
+	runLog.Printf("[deploy:%s] start %s@%s (%s) -> %s", req.RunID, req.Repo, req.SHA, req.Branch, req.App.Name)
+
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		var tokenErr error
+		token, tokenErr = m.github.DeployToken(req.InstallationID)
+		if tokenErr != nil {
+			runLog.Printf("[deploy:%s] failed to get GitHub token: %v", req.RunID, tokenErr)
+			return DeployTiming{}, tokenErr
+		}
+	}
+
+	skipStatus := truthyEnv("SINGLESERVER_SKIP_COMMIT_STATUS")
+	if !skipStatus {
+		_ = m.github.CreateCommitStatus(req.Repo, req.SHA, token, "pending", "Single Server deploying "+req.App.Name)
+	}
+
+	timing, err := m.runKamal(req, token, runLog)
+	if err == nil {
+		err = m.runHealthcheck(req.App, req.RunID, runLog)
+	}
+	if err != nil {
+		if !skipStatus {
+			m.reportStatus(req, "failure", "Single Server deploy failed: "+err.Error(), runLog.Printf)
+		}
+		runLog.Printf("[deploy:%s] failed after %dms: %v", req.RunID, time.Since(start).Milliseconds(), err)
 		return DeployTiming{}, err
 	}
 
-	_ = m.github.CreateCommitStatus(req.Repo, req.SHA, token, "success", fmt.Sprintf("Single Server deployed in %dms", timing.TotalMS))
-	m.logger.Printf("[deploy:%s] success total_ms=%d", req.RunID, timing.TotalMS)
+	if !skipStatus {
+		m.reportStatus(req, "success", fmt.Sprintf("Single Server deployed in %dms", timing.TotalMS), runLog.Printf)
+	}
+	runLog.Printf("[deploy:%s] success total_ms=%d", req.RunID, timing.TotalMS)
+	m.pruneAfterDeploy(req.RunID, runLog.Printf)
 	return timing, nil
 }
 
@@ -103,7 +153,7 @@ type DeployTiming struct {
 	Line    string
 }
 
-func (m *DeployManager) runKamal(req DeployRequest, token string) (DeployTiming, error) {
+func (m *DeployManager) runKamal(req DeployRequest, token string, runLog *deployRunLogger) (DeployTiming, error) {
 	app, err := appWithServerSecrets(req.App)
 	if err != nil {
 		return DeployTiming{}, err
@@ -158,11 +208,15 @@ func (m *DeployManager) runKamal(req DeployRequest, token string) (DeployTiming,
 	command.Env = append(command.Env, funnelEnv...)
 
 	var combined lockedBuffer
-	command.Stdout = &lineLogger{prefix: "[deploy:" + req.RunID + "] out: ", logger: m.logger, sink: &combined}
-	command.Stderr = &lineLogger{prefix: "[deploy:" + req.RunID + "] err: ", logger: m.logger, sink: &combined}
+	stdoutLogger := &lineLogger{prefix: "[deploy:" + req.RunID + "] out: ", logger: runLog, sink: &combined}
+	stderrLogger := &lineLogger{prefix: "[deploy:" + req.RunID + "] err: ", logger: runLog, sink: &combined}
+	command.Stdout = stdoutLogger
+	command.Stderr = stderrLogger
 
 	start := time.Now()
 	err = command.Run()
+	stdoutLogger.flush()
+	stderrLogger.flush()
 	if ctx.Err() == context.DeadlineExceeded {
 		return DeployTiming{}, fmt.Errorf("deploy timed out after %s", req.App.DeployTimeoutDuration())
 	}
@@ -197,7 +251,7 @@ func (m *DeployManager) runKamal(req DeployRequest, token string) (DeployTiming,
 	return DeployTiming{TotalMS: totalMS, Line: timingLine}, nil
 }
 
-func (m *DeployManager) runHealthcheck(app AppConfig, runID string) error {
+func (m *DeployManager) runHealthcheck(app AppConfig, runID string, runLog *deployRunLogger) error {
 	if app.Healthcheck == "" {
 		return nil
 	}
@@ -221,7 +275,7 @@ func (m *DeployManager) runHealthcheck(app AppConfig, runID string) error {
 			_ = res.Body.Close()
 			if res.StatusCode >= 200 && res.StatusCode < 400 {
 				cancel()
-				m.logger.Printf("[deploy:%s] healthcheck ok %s", runID, app.Healthcheck)
+				runLog.Printf("[deploy:%s] healthcheck ok %s", runID, app.Healthcheck)
 				return nil
 			}
 			lastErr = fmt.Errorf("healthcheck %s returned %d", app.Healthcheck, res.StatusCode)
@@ -280,7 +334,7 @@ func (b *lockedBuffer) String() string {
 
 type lineLogger struct {
 	prefix string
-	logger *log.Logger
+	logger linePrinter
 	sink   *lockedBuffer
 	buf    bytes.Buffer
 }
